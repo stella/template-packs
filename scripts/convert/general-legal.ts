@@ -34,16 +34,16 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 import { createRequire } from "node:module";
+import { packDocx } from "../lib/docx-zip";
 
 const STELLA_API = process.cwd();
 if (!existsSync(join(STELLA_API, "src/lib/docx/template-manifest.ts"))) {
   console.error("run this script from the apps/api directory of a Stella checkout");
   process.exit(2);
 }
-// Resolve jszip and slimdom from the Stella checkout so the DOM classes match
+// Resolve slimdom from the Stella checkout so the DOM classes match
 // the ones its libraries use.
 const stellaRequire = createRequire(join(STELLA_API, "package.json"));
-const JSZip = stellaRequire("jszip") as typeof import("jszip");
 const slimdom = stellaRequire("slimdom") as typeof import("slimdom");
 const GENERAL_LEGAL_SRC = process.env["GENERAL_LEGAL_SRC"];
 const TEMPLATE_PACKS = process.env["TEMPLATE_PACKS"] ?? resolve(import.meta.dir, "../..");
@@ -856,24 +856,25 @@ const leftoverTokens = (xml: string): string[] => {
 };
 
 const recompress = async (docx: Buffer): Promise<Buffer> => {
-  const zip = await JSZip.loadAsync(docx);
-  return Buffer.from(await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE", compressionOptions: { level: 9 } }));
+  return packDocx(await new Bun.Archive(docx, { format: "zip" }).files());
 };
 
 const convertTemplate = async (spec: TemplateSpec): Promise<{ fieldCount: number; leftovers: string[] }> => {
   const sourcePath = join(GENERAL_LEGAL_SRC, "docx-originals", `${spec.source.docx}.docx`);
   const original = await readFile(sourcePath);
-  const zip = await JSZip.loadAsync(original);
+  const zip = await new Bun.Archive(original, { format: "zip" }).files();
 
   const totals = new Map<Replacement, number>();
   const leftovers = new Set<string>();
-  for (const path of ooxml.templateContentPartPaths(Object.keys(zip.files))) {
-    const xml = await zip.file(path)!.async("string");
+  for (const path of ooxml.templateContentPartPaths([...zip.keys()])) {
+    const file = zip.get(path);
+    if (!file) throw new Error(`Missing template part ${path}`);
+    const xml = await file.text();
     const { xml: converted, matches } = convertPart(xml, spec, path === "word/document.xml");
     for (const [replacement, n] of matches) {
       totals.set(replacement, (totals.get(replacement) ?? 0) + n);
     }
-    zip.file(path, converted);
+    zip.set(path, new File([converted], path));
     for (const token of leftoverTokens(converted)) {
       leftovers.add(token);
     }
@@ -903,7 +904,7 @@ const convertTemplate = async (spec: TemplateSpec): Promise<{ fieldCount: number
     throw new Error(`${spec.slug}:\n  ${problems.join("\n  ")}`);
   }
 
-  const withMarkers = Buffer.from(await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }));
+  const withMarkers = await packDocx(zip);
   const manifest: TemplateManifest = { version: 1, fields: spec.fields };
   // writeManifest stores entries uncompressed; repack with DEFLATE for a small file.
   const docx = await recompress(await manifestLib.writeManifest(withMarkers, manifest));

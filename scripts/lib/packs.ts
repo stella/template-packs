@@ -13,7 +13,6 @@ import { join, resolve } from "node:path";
 
 import { Ajv2020, type ErrorObject } from "ajv/dist/2020.js";
 import addFormats from "ajv-formats";
-import JSZip from "jszip";
 
 import schema from "../../schema/pack.schema.json" with { type: "json" };
 
@@ -156,11 +155,13 @@ export type DocxInspection = {
 
 export const inspectDocx = async (buffer: Buffer): Promise<DocxInspection> => {
   const sha256 = createHash("sha256").update(buffer).digest("hex");
-  const zip = await JSZip.loadAsync(buffer);
+  const files = await new Bun.Archive(buffer, { format: "zip" }).files(["customXml/item*.xml", "word/*.xml"]);
+  const parts = [...files].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
 
   let manifestFields: string[] | null = null;
-  for (const path of Object.keys(zip.files).filter((p) => /^customXml\/item\d+\.xml$/u.test(p)).sort()) {
-    const xml = await zip.file(path)!.async("string");
+  for (const [path, file] of parts) {
+    if (!/^customXml\/item\d+\.xml$/u.test(path)) continue;
+    const xml = await file.text();
     if (!xml.includes(MANIFEST_NS)) {
       continue;
     }
@@ -173,8 +174,9 @@ export const inspectDocx = async (buffer: Buffer): Promise<DocxInspection> => {
   }
 
   const counts = new Map<string, number>();
-  for (const path of Object.keys(zip.files).filter((p) => CONTENT_PART_RE.test(p)).sort()) {
-    scanPlaceholders(await zip.file(path)!.async("string"), counts);
+  for (const [path, file] of parts) {
+    if (!CONTENT_PART_RE.test(path)) continue;
+    scanPlaceholders(await file.text(), counts);
   }
 
   return {

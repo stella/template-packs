@@ -15,8 +15,6 @@
   "devDependencies": {
     "bun-types": "1.5.0",
     "ajv": "^8.17.1",
-    "ajv-formats": "^3.0.1",
-    "jszip": "^3.10.2",
-    "typescript": "^7.0.2"
+    "ajv-formats": "^3.0.1"
   }
 }
