@@ -1,0 +1,7 @@
+{
+  "extends": "../../../stella-v1/apps/api/tsconfig.json",
+  "compilerOptions": {
+    "typeRoots": ["../../../stella-v1/apps/api/node_modules", "../../../stella-v1/node_modules"]
+  },
+  "include": ["./*.ts", "../../../stella-v1/types"]
+}

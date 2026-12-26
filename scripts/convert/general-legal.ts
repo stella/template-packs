@@ -13,78 +13,30 @@
  * marks with highlight or brackets are left in place and listed in each
  * template README under "Review notes".
  *
- * Dependencies: this script reuses Stella's DOCX libraries (manifest writer,
- * run-splitting text replacement, template discovery) and therefore needs a
- * checkout of https://github.com/stella/stella. Run it from that checkout's
- * apps/api directory (its tsconfig path aliases and .env must resolve):
- *
- *   cd <stella>/apps/api
- *   cp -n .env.example .env
- *   GENERAL_LEGAL_SRC=<clone of General-Legal/legal-templates> \
- *   TEMPLATE_PACKS=<clone of stella/template-packs> \
- *   bun $TEMPLATE_PACKS/scripts/convert/general-legal.ts
+ * See scripts/convert/README.md for the pinned Stella checkout and invocation.
  *
  * Outputs, per template: templates/<slug>/template.docx, README.md and
  * template.md (the source markdown with an attribution header). pack.json is
  * maintained by hand.
  */
 
-import { existsSync, mkdirSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
-import { createRequire } from "node:module";
+import { loadStella } from "./load-stella";
+import type { FieldMeta, TemplateManifest, XmlElement } from "./stella-v1";
 import { packDocx } from "../lib/docx-zip";
 
-const STELLA_API = process.cwd();
-if (!existsSync(join(STELLA_API, "src/lib/docx/template-manifest.ts"))) {
-  console.error("run this script from the apps/api directory of a Stella checkout");
-  process.exit(2);
-}
-// Resolve slimdom from the Stella checkout so the DOM classes match
-// the ones its libraries use.
-const stellaRequire = createRequire(join(STELLA_API, "package.json"));
-const slimdom = stellaRequire("slimdom") as typeof import("slimdom");
-const GENERAL_LEGAL_SRC = process.env["GENERAL_LEGAL_SRC"];
+const sourceRoot = process.env["GENERAL_LEGAL_SRC"];
 const TEMPLATE_PACKS = process.env["TEMPLATE_PACKS"] ?? resolve(import.meta.dir, "../..");
-if (!GENERAL_LEGAL_SRC) {
+if (!sourceRoot) {
   console.error("GENERAL_LEGAL_SRC must point at a clone of General-Legal/legal-templates");
   process.exit(2);
 }
 
-type FieldMeta = {
-  path: string;
-  label?: string;
-  hint?: string;
-  inputType?: "text" | "number" | "boolean" | "date" | "select";
-  options?: string[];
-  required?: boolean;
-  dateFormat?: { locale: string; style: "long" | "medium" | "short" | "iso" };
-};
-type TemplateManifest = { version: number; fields: FieldMeta[] };
-
-const manifestLib = (await import(`${STELLA_API}/src/lib/docx/template-manifest.ts`)) as {
-  writeManifest: (docx: Buffer, manifest: TemplateManifest) => Promise<Buffer>;
-  readManifest: (docx: Buffer) => Promise<TemplateManifest | null>;
-};
-const discoverLib = (await import(`${STELLA_API}/src/lib/docx/discover-template.ts`)) as {
-  discoverTemplate: (docx: Buffer) => Promise<{
-    placeholders: { name: string; count: number }[];
-    fields: { path: string; kind: string }[];
-    structureErrors: { message: string }[];
-  }>;
-};
-const richPatch = (await import(`${STELLA_API}/src/lib/docx/rich-patch.ts`)) as {
-  paragraphSpanText: (p: slimdom.Element) => string;
-  replaceParagraphTextRanges: (
-    p: slimdom.Element,
-    ranges: readonly { start: number; end: number; value: string }[],
-  ) => void;
-};
-const ooxml = (await import(`${STELLA_API}/src/lib/docx/ooxml.ts`)) as {
-  W_NS: string;
-  templateContentPartPaths: (paths: Iterable<string>) => string[];
-};
+const GENERAL_LEGAL_SRC = sourceRoot;
+const { slimdom, manifestLib, discoverLib, richPatch, ooxml } = await loadStella();
 const { W_NS } = ooxml;
 
 // ── Spec types ────────────────────────────────────────────
@@ -681,7 +633,7 @@ function privacyPolicySpecs(): TemplateSpec[] {
 
 // ── Conversion ────────────────────────────────────────────
 
-type Range = { start: number; end: number; value: string };
+type Range = Parameters<typeof richPatch.replaceParagraphTextRanges>[1][number];
 
 const findAll = (haystack: string, needle: string): number[] => {
   const hits: number[] = [];
@@ -696,10 +648,10 @@ const findAll = (haystack: string, needle: string): number[] => {
   }
 };
 
-const runText = (run: slimdom.Element): string =>
+const runText = (run: XmlElement): string =>
   [...run.getElementsByTagNameNS(W_NS, "t")].map((n) => n.textContent ?? "").join("");
 
-const isHighlighted = (run: slimdom.Element): boolean => {
+const isHighlighted = (run: XmlElement): boolean => {
   const rPr = [...run.getElementsByTagNameNS(W_NS, "rPr")][0];
   if (!rPr) {
     return false;
@@ -709,7 +661,7 @@ const isHighlighted = (run: slimdom.Element): boolean => {
   return (!!highlight && highlight !== "none") || (!!shd && shd !== "auto");
 };
 
-const removeHighlight = (run: slimdom.Element): void => {
+const removeHighlight = (run: XmlElement): void => {
   const rPr = [...run.getElementsByTagNameNS(W_NS, "rPr")][0];
   if (!rPr) {
     return;
@@ -723,7 +675,7 @@ const removeHighlight = (run: slimdom.Element): void => {
 
 /** A paragraph whose every text run is highlighted is a block highlight (an
  *  optional or added section), not an over-long placeholder highlight. */
-const isBlockHighlighted = (paragraph: slimdom.Element): boolean => {
+const isBlockHighlighted = (paragraph: XmlElement): boolean => {
   const runs = [...paragraph.getElementsByTagNameNS(W_NS, "r")].filter((r) => runText(r).trim() !== "");
   const text = runs.map(runText).join("");
   return text.length > 100 && runs.every(isHighlighted);
@@ -734,9 +686,9 @@ const MAX_REMNANT_LENGTH = 40;
 /** Runs whose only children are `rPr` and empty `w:t` (left behind by the
  *  run split) carry nothing; drop them so a marker's neighbours are its real
  *  text neighbours. */
-const removeEmptyRuns = (paragraph: slimdom.Element): void => {
+const removeEmptyRuns = (paragraph: XmlElement): void => {
   for (const run of [...paragraph.getElementsByTagNameNS(W_NS, "r")]) {
-    const children = [...run.childNodes].filter((c): c is slimdom.Element => c.nodeType === 1);
+    const children = [...run.childNodes].filter(ooxml.isElement);
     const carriesNothing = children.every(
       (c) => c.localName === "rPr" || (c.localName === "t" && (c.textContent ?? "") === ""),
     );
@@ -746,11 +698,11 @@ const removeEmptyRuns = (paragraph: slimdom.Element): void => {
   }
 };
 
-const siblingRun = (run: slimdom.Element, direction: "previous" | "next"): slimdom.Element | null => {
+const siblingRun = (run: XmlElement, direction: "previous" | "next"): XmlElement | null => {
   let node = direction === "previous" ? run.previousSibling : run.nextSibling;
   while (node) {
-    if (node.nodeType === 1 && (node as slimdom.Element).localName === "r") {
-      return node as slimdom.Element;
+    if (ooxml.isElement(node) && node.localName === "r") {
+      return node;
     }
     node = direction === "previous" ? node.previousSibling : node.nextSibling;
   }
@@ -764,7 +716,7 @@ const siblingRun = (run: slimdom.Element, direction: "previous" | "next"): slimd
  * marker are de-highlighted too, unless the whole paragraph is a block
  * highlight (an optional section), which is left as found.
  */
-const stripHighlightAroundMarkers = (paragraph: slimdom.Element, blockHighlighted: boolean): void => {
+const stripHighlightAroundMarkers = (paragraph: XmlElement, blockHighlighted: boolean): void => {
   for (const run of [...paragraph.getElementsByTagNameNS(W_NS, "r")]) {
     if (!/^\{\{[^{}]+\}\}$/u.test(runText(run))) {
       continue;
@@ -796,7 +748,7 @@ const convertPart = (xml: string, spec: TemplateSpec, isMainDocument: boolean): 
   const doc = slimdom.parseXmlDocument(xml);
   const paragraphs = [...doc.getElementsByTagNameNS(W_NS, "p")];
   const matches = new Map<Replacement, number>();
-  const byParagraph = new Map<number, Range[]>();
+  const byParagraph = new Map<XmlElement, Range[]>();
 
   spec.replacements.forEach((replacement) => {
     matches.set(replacement, matches.get(replacement) ?? 0);
@@ -816,7 +768,7 @@ const convertPart = (xml: string, spec: TemplateSpec, isMainDocument: boolean): 
         hits = hit === undefined ? [] : [hit];
       }
       for (const start of hits) {
-        const ranges = byParagraph.get(index) ?? [];
+        const ranges = byParagraph.get(paragraph) ?? [];
         const range: Range = { start, end: start + replacement.find.length, value: `{{${replacement.field}}}` };
         const overlap = ranges.find((r) => r.start < range.end && range.start < r.end);
         if (overlap) {
@@ -825,14 +777,13 @@ const convertPart = (xml: string, spec: TemplateSpec, isMainDocument: boolean): 
           );
         }
         ranges.push(range);
-        byParagraph.set(index, ranges);
+        byParagraph.set(paragraph, ranges);
         matches.set(replacement, (matches.get(replacement) ?? 0) + 1);
       }
     }
   });
 
-  for (const [index, ranges] of byParagraph) {
-    const paragraph = paragraphs[index]!;
+  for (const [paragraph, ranges] of byParagraph) {
     const blockHighlighted = isBlockHighlighted(paragraph);
     richPatch.replaceParagraphTextRanges(paragraph, ranges);
     removeEmptyRuns(paragraph);
